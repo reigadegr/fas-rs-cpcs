@@ -12,3 +12,6 @@ aya = { version = "0.16.0", default-features = false, optional = true }
 
 [lib]
 path = "src/lib.rs"
+
+[lints]
+workspace = true

@@ -128,8 +128,6 @@ fn build(release: bool, verbose: bool) -> Result<()> {
         "aarch64-linux-android",
         "-Z",
         "build-std",
-        "-Z",
-        "trim-paths",
     ]);
 
     if release {
@@ -183,8 +181,6 @@ fn check(release: bool, verbose: bool) -> Result<()> {
         "aarch64-linux-android",
         "-Z",
         "build-std",
-        "-Z",
-        "trim-paths",
     ]);
     cargo.env("RUSTFLAGS", "-C default-linker-libraries");
 

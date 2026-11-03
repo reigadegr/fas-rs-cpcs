@@ -10,3 +10,6 @@ aya-ebpf = "0.3.0"
 [[bin]]
 name = "cpcs-analyzer"
 path = "src/main.rs"
+
+[lints]
+workspace = true
