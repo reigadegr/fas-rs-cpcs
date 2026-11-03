@@ -34,6 +34,14 @@ const DIRECT_PROBE_STALE_AFTER: Duration = Duration::from_millis(300);
 const DEFAULT_UPROBE_SYMBOL: &str =
     "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE";
 const LEGACY_UPROBE_SYMBOL: &str = "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi";
+/// Android 17 起 `Surface::queueBuffer(ANativeWindowBuffer*, int)` 被改名为
+/// `hook_queueBuffer(ANativeWindow*, ANativeWindowBuffer*, int)`，仍是
+/// `ANativeWindow` 每提交一帧的入口，因此作为同一语义的替代挂载点。
+const ANDROID17_UPROBE_SYMBOL: &str =
+    "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi";
+/// 上一条符号缺失时的兜底：`hook_queueBuffer` 的内部实现。
+const ANDROID17_INTERNAL_UPROBE_SYMBOL: &str =
+    "_ZN7android7Surface19queueBufferInternalEP13ANativeWindowP19ANativeWindowBufferi";
 const DEFAULT_UPROBE_LIB: &str = "/system/lib64/libgui.so";
 
 /// eBPF 程序与 ring buffer 的名字，需与 `cpcs-analyzer-ebpf` 中的声明一致。
@@ -640,45 +648,69 @@ fn load_bpf() -> Result<Ebpf> {
     Ok(bpf)
 }
 
+/// uprobe 目标库的候选路径，按优先级排列。
+///
+/// 同一个库在 Android 上可能来自 system 分区或 APEX，也可能按 32/64 位落在
+/// `lib32`/`lib64`，配置里的绝对路径未必是目标进程实际映射的那一份。只传裸
+/// 文件名时 aya 会读 `/proc/<pid>/maps`（再退回 ld.so.cache）定位进程真正加载
+/// 的路径，因此优先用它，最后才退回配置的路径本身。
+fn uprobe_targets(configured: &str) -> Vec<&Path> {
+    let path = Path::new(configured);
+    let mut targets = Vec::with_capacity(2);
+    if let Some(name) = path.file_name() {
+        let name = Path::new(name);
+        if name != path {
+            targets.push(name);
+        }
+    }
+    targets.push(path);
+    targets
+}
+
 fn attach_frame_uprobe(bpf: &mut Ebpf, pid: i32, cfg: &AnalyzerConfig) -> Result<()> {
     let program: &mut UProbe = bpf_program(bpf, FRAME_PROGRAM)?;
     program.load()?;
     let pid = NonZeroU32::new(pid.try_into().map_err(|_| anyhow!("invalid pid: {pid}"))?)
         .ok_or_else(|| anyhow!("invalid pid: {pid}"))?;
 
-    // Mirror frame-analyzer's proven attach order for Android compatibility.
-    let candidates = if cfg.uprobe_symbol != DEFAULT_UPROBE_SYMBOL
-        && cfg.uprobe_symbol != LEGACY_UPROBE_SYMBOL
-    {
-        vec![
-            cfg.uprobe_symbol.as_str(),
-            LEGACY_UPROBE_SYMBOL,
-            DEFAULT_UPROBE_SYMBOL,
-        ]
-    } else {
-        vec![LEGACY_UPROBE_SYMBOL, DEFAULT_UPROBE_SYMBOL]
-    };
+    // Mirror frame-analyzer's proven attach order for Android compatibility;
+    // Android 17 的两个替代挂载点排在最后，只在旧符号缺失时才启用。
+    let known = [
+        LEGACY_UPROBE_SYMBOL,
+        DEFAULT_UPROBE_SYMBOL,
+        ANDROID17_UPROBE_SYMBOL,
+        ANDROID17_INTERNAL_UPROBE_SYMBOL,
+    ];
+    let mut candidates = known.to_vec();
+    if !known.contains(&cfg.uprobe_symbol.as_str()) {
+        candidates.insert(0, cfg.uprobe_symbol.as_str());
+    }
 
+    let targets = uprobe_targets(&cfg.uprobe_lib);
     let mut seen = HashSet::new();
-    let mut last_err = None;
+    let mut failures = Vec::new();
+
     for symbol in candidates {
         if !seen.insert(symbol) {
             continue;
         }
 
-        match program.attach(
-            [symbol],
-            cfg.uprobe_lib.as_str(),
-            UProbeScope::OneProcess(pid),
-        ) {
-            Ok(_) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        for target in &targets {
+            match program.attach([symbol], target, UProbeScope::OneProcess(pid)) {
+                Ok(_) => {
+                    log::debug!("attach frame_point: {symbol} @ {}", target.display());
+                    return Ok(());
+                }
+                // aya 的 Display 会丢掉符号名与底层原因，这里用 Debug 保留全部细节
+                Err(e) => failures.push(format!("{symbol} @ {}: {e:?}", target.display())),
+            }
         }
     }
 
-    let last_err = last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string());
-
-    Err(anyhow!("attach frame_point failed: {last_err}"))
+    Err(anyhow!(
+        "attach frame_point failed, all candidates rejected: {}",
+        failures.join("; ")
+    ))
 }
 
 fn attach_sched_tracepoints(bpf: &mut Ebpf) -> Result<()> {
