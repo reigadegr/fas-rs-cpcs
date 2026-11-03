@@ -108,6 +108,7 @@ pub struct Looper {
     fas_state: FasState,
     controller_state: ControllerState,
     cpcs_attached: HashSet<i32>,
+    analyzer_failures: HashSet<i32>,
 }
 
 impl Looper {
@@ -148,6 +149,7 @@ impl Looper {
                 error_ratio_ema: None,
             },
             cpcs_attached: HashSet::new(),
+            analyzer_failures: HashSet::new(),
         }
     }
 
@@ -223,7 +225,17 @@ impl Looper {
                 continue;
             }
 
-            let _ = self.analyzer_state.analyzer.attach_app(pid);
+            // 附着失败是「没有帧数据」的唯一线索，但循环每秒都会重试，只在
+            // 首次失败时告警，成功后清掉标记，避免刷屏。
+            match self.analyzer_state.analyzer.attach_app(pid) {
+                Ok(()) => {
+                    self.analyzer_failures.remove(&pid);
+                }
+                Err(e) if self.analyzer_failures.insert(pid) => {
+                    warn!("frame analyzer attach failed pid={pid} pkg={pkg}: {e:#}");
+                }
+                Err(_) => {}
+            }
             if self.cpcs_attached.insert(pid) {
                 cpcs_changed = true;
             }

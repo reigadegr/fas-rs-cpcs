@@ -41,4 +41,6 @@ pub enum AnalyzerError {
     ProgramNotFound(String),
     #[error("Bpf map `{0}` not found")]
     MapNotFound(String),
+    #[error("Attach uprobe failed, all candidates rejected: {0}")]
+    AttachFailed(String),
 }
