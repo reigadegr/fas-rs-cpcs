@@ -81,7 +81,9 @@ impl Node {
             };
 
             if entry.file_type()?.is_file() {
-                let id = entry.file_name().into_string().unwrap();
+                let Ok(id) = entry.file_name().into_string() else {
+                    continue;
+                };
                 let value = fs::read_to_string(entry.path())?;
                 self.map.insert(id, value);
             }

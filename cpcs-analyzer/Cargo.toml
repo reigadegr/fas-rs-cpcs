@@ -12,6 +12,7 @@ ctor = "1.0.13"
 libc = "0.2.191"
 log = "0.4.35"
 mio = { version = "1.2.4", features = ["os-ext"] }
+num-traits = "0.2.19"
 rustix = { version = "1.1.6", features = ["process"] }
 
 [build-dependencies]

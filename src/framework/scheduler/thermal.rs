@@ -37,6 +37,20 @@ pub struct Thermal {
 const TEMP_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
 impl Thermal {
+    /// 读取不到 thermal 设备时的空实现。
+    ///
+    /// 没有采集节点意味着温度恒为 0，不会产生温度偏移，温控功能降级失效，
+    /// 但调度主流程仍可继续运行。
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            target_fps_offset: 0.0,
+            core_temperature: 0,
+            nodes: Vec::new(),
+            last_temp_update: Instant::now(),
+        }
+    }
+
     pub fn new() -> Result<Self> {
         let mut nodes = Vec::new();
         for device in fs::read_dir("/sys/devices/virtual/thermal")? {
@@ -56,7 +70,11 @@ impl Thermal {
             target_fps_offset: 0.0,
             core_temperature: 0,
             nodes,
-            last_temp_update: Instant::now().checked_sub(TEMP_UPDATE_INTERVAL).unwrap(),
+            // 开机初期 `Instant::now()` 可能不足一个更新周期，无法回退时退化为 now，
+            // 首次温度更新相应推迟一个周期，不影响之后的行为。
+            last_temp_update: Instant::now()
+                .checked_sub(TEMP_UPDATE_INTERVAL)
+                .unwrap_or_else(Instant::now),
         })
     }
 

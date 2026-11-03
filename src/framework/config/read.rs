@@ -37,12 +37,18 @@ pub(super) fn wait_and_read(path: &Path, std_path: &Path, sx: &Sender<ConfigData
                 {
                     error!("Failed to read scene games: {e}");
                 }
-                sx.send(config).unwrap();
+                if let Err(e) = sx.send(config) {
+                    error!("Config receiver is gone, stop watching: {e}");
+                    return Ok(());
+                }
             }
             Err(e) => {
                 error!("Too many retries reading config: {e}");
                 error!("Using standard profile until user config is available.");
-                sx.send(std_config.clone()).unwrap();
+                if let Err(e) = sx.send(std_config.clone()) {
+                    error!("Config receiver is gone, stop watching: {e}");
+                    return Ok(());
+                }
             }
         }
 

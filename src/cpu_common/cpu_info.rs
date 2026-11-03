@@ -90,7 +90,9 @@ impl Info {
             self.verify_timer = Instant::now();
 
             if let Some(verify_freq) = self.verify_freq {
-                let current_freq = self.read_freq();
+                let Some(current_freq) = self.read_freq() else {
+                    return;
+                };
                 let min_acceptable_freq = self
                     .freqs
                     .iter()
@@ -175,14 +177,16 @@ impl Info {
         self.last_written_freq = Some(self.snap_to_available_freq(clamped));
     }
 
-    pub fn read_freq(&self) -> isize {
+    /// 读取当前频率。
+    ///
+    /// 节点不存在、内容为空或解析失败时返回 `None`，由调用方决定是跳过本轮还是
+    /// 沿用旧值；读不到频率属于可恢复情况，不应该让守护进程 panic。
+    pub fn read_freq(&self) -> Option<isize> {
         fs::read_to_string(self.path.join("scaling_cur_freq"))
-            .context("Failed to read scaling_cur_freq")
-            .unwrap()
+            .ok()?
             .trim()
             .parse::<isize>()
-            .context("Failed to parse scaling_cur_freq")
-            .unwrap()
+            .ok()
     }
 
     fn max_freq_path(&self) -> PathBuf {

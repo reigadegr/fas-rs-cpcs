@@ -9,16 +9,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use aya::{
     Ebpf, include_bytes_aligned,
-    maps::{Array, HashMap as UserHashMap, IterableMap, MapData, RingBuf},
-    programs::{TracePoint, UProbe, uprobe::UProbeScope},
+    maps::{Array, HashMap as UserHashMap, IterableMap, Map, MapData, RingBuf},
+    programs::{Program, TracePoint, UProbe, uprobe::UProbeScope},
 };
 use cpcs_analyzer_common::{DagThreadMetrics, Event, EventKind};
 use ctor::ctor;
 use log::warn;
 use mio::{Events, Interest, Poll, Token, event::Event as MioEvent, unix::SourceFd};
+use num_traits::ToPrimitive;
 
 pub type Pid = i32;
 
@@ -34,6 +35,72 @@ const DEFAULT_UPROBE_SYMBOL: &str =
     "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE";
 const LEGACY_UPROBE_SYMBOL: &str = "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi";
 const DEFAULT_UPROBE_LIB: &str = "/system/lib64/libgui.so";
+
+/// eBPF 程序与 ring buffer 的名字，需与 `cpcs-analyzer-ebpf` 中的声明一致。
+const FRAME_PROGRAM: &str = "frame_point";
+const RING_BUF_MAP: &str = "FRAME_RING";
+
+/// 取出名为 `name` 的 eBPF map，并转换成目标类型。
+///
+/// map 名字是编译期常量，取不到说明用户态与 eBPF 产物版本不一致，
+/// 这里返回带名字的错误而不是 panic，便于定位。
+fn bpf_map<'a, T>(ebpf: &'a mut Ebpf, name: &str) -> Result<T>
+where
+    T: TryFrom<&'a mut Map>,
+    T::Error: Into<anyhow::Error>,
+{
+    let map = ebpf
+        .map_mut(name)
+        .ok_or_else(|| anyhow!("bpf map `{name}` not found"))?;
+    T::try_from(map).map_err(Into::into)
+}
+
+/// 取出名为 `name` 的 eBPF 程序，并转换成目标类型。
+fn bpf_program<'a, T>(ebpf: &'a mut Ebpf, name: &str) -> Result<T>
+where
+    T: TryFrom<&'a mut Program>,
+    T::Error: Into<anyhow::Error>,
+{
+    let program = ebpf
+        .program_mut(name)
+        .ok_or_else(|| anyhow!("bpf program `{name}` not found"))?;
+    T::try_from(program).map_err(Into::into)
+}
+
+/// 拆分 eBPF 侧编码的 64 位 key：高 32 位是前驱/线程 id，低 32 位是后继/policy。
+///
+/// 用字节拆分而不是 `as` 强转，保证在任意位宽下都不会截断或符号扩展。
+const fn split_key(key: u64) -> (u32, u32) {
+    let bytes = key.to_be_bytes();
+    (
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    )
+}
+
+/// 把 `[0, 1]` 区间内的权重变成 Q32 定点数（`1.0` 对应 `2^32`）。
+///
+/// 用 `ToPrimitive` 的受检转换代替 `as`，越界或非有限值退化为 0。
+#[must_use]
+fn weight_to_q32(weight: f64) -> u128 {
+    const Q32: f64 = 4_294_967_296.0;
+    let scaled = (weight * Q32).round();
+    scaled.to_u64().map_or(0, u128::from)
+}
+
+/// 按权重缩放纳秒计数并四舍五入回 `u64`。
+///
+/// `value` 是单帧内的纳秒累加值，`weight` 由关键子图计算得到、落在 `[0, 1]`
+/// 区间。缩放走 `u128` 定点乘法，不做浮点到整数的截断转换。
+fn scale_ns(value: u64, weight: f64) -> u64 {
+    if !weight.is_finite() || weight <= 0.0 {
+        return 0;
+    }
+    // 权重饱和到 1，保证结果不超出 `value`；u128 乘积最大 2^96，不会溢出
+    let product = u128::from(value) * weight_to_q32(weight.min(1.0));
+    let scaled = (product + (1 << 31)) >> 32;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
 
 #[ctor(unsafe)]
 fn ebpf_workaround() {
@@ -123,7 +190,7 @@ impl Analyzer {
         validate_config(&cfg)?;
         let cpu_policy = load_cpu_policy_map()?;
         let policy_ids = sorted_policies(&cpu_policy);
-        let policy_capacity = load_policy_capacity(&cpu_policy)?;
+        let policy_capacity = load_policy_capacity(&cpu_policy);
 
         Ok(Self {
             poll: None,
@@ -145,7 +212,7 @@ impl Analyzer {
         let target = AnalyzeTarget::new(
             pid,
             self.cfg.clone(),
-            self.cpu_policy.clone(),
+            &self.cpu_policy,
             self.policy_ids.clone(),
             self.policy_capacity.clone(),
         )?;
@@ -230,6 +297,7 @@ impl Analyzer {
         }
     }
 
+    #[must_use]
     pub fn latest_for(&self, pid: i32) -> Option<&PolicyWeights> {
         let item = self.latest.get(&pid)?;
         if item.received_at.elapsed() > self.cfg.stale_timeout {
@@ -266,9 +334,11 @@ impl Analyzer {
         let poll = Poll::new()?;
 
         for (pid, handler) in &mut self.map {
+            let token = usize::try_from(*pid)
+                .with_context(|| format!("invalid pid as poll token: {pid}"))?;
             poll.registry().register(
                 &mut SourceFd(&handler.ring.as_raw_fd()),
-                Token(*pid as usize),
+                Token(token),
                 Interest::READABLE,
             )?;
         }
@@ -285,7 +355,7 @@ impl Analyzer {
 
         let weights = match update_result {
             Ok(UpdateOutcome::Weights(weights)) => weights,
-            Ok(UpdateOutcome::Skipped) | Ok(UpdateOutcome::RingEmpty) => return None,
+            Ok(UpdateOutcome::Skipped | UpdateOutcome::RingEmpty) => return None,
             Err(e) => {
                 warn!("cpcs update failed for pid={pid}: {e:#}");
                 let _ = self.detach_app(pid);
@@ -384,14 +454,15 @@ impl AnalyzeTarget {
     fn new(
         pid: i32,
         cfg: AnalyzerConfig,
-        cpu_policy: HashMap<u32, u32>,
+        cpu_policy: &HashMap<u32, u32>,
         policy_ids: Vec<u32>,
         policy_capacity: HashMap<u32, f64>,
     ) -> Result<Self> {
         let mut uprobe = UprobeHandler::attach_app(pid, &cfg)?;
 
-        init_target_filters(uprobe.bpf_mut(), Some(pid as u32))?;
-        init_cpu_policy_filters(uprobe.bpf_mut(), &cpu_policy)?;
+        let tgid = u32::try_from(pid).with_context(|| format!("invalid pid: {pid}"))?;
+        init_target_filters(uprobe.bpf_mut(), Some(tgid))?;
+        init_cpu_policy_filters(uprobe.bpf_mut(), cpu_policy)?;
         init_dag_bank(uprobe.bpf_mut())?;
         let (stats_map_fds, edge_map_fds) = collect_dag_bank_fds(uprobe.bpf_mut())?;
         let ring = uprobe.take_ring()?;
@@ -423,7 +494,9 @@ impl AnalyzeTarget {
 
     fn update(&mut self) -> Result<UpdateOutcome> {
         if self.last_tid_refresh.elapsed() >= Duration::from_secs(2) {
-            refresh_target_tids(self.uprobe.bpf_mut(), self.pid as u32)?;
+            let pid =
+                u32::try_from(self.pid).with_context(|| format!("invalid pid: {}", self.pid))?;
+            refresh_target_tids(self.uprobe.bpf_mut(), pid)?;
             self.last_tid_refresh = Instant::now();
         }
 
@@ -445,7 +518,9 @@ impl AnalyzeTarget {
             return Ok(UpdateOutcome::Skipped);
         }
 
-        let bank = event.arg1 as u32;
+        let Ok(bank) = u32::try_from(event.arg1) else {
+            return Ok(UpdateOutcome::Skipped);
+        };
         if bank >= DAG_BANKS {
             return Ok(UpdateOutcome::Skipped);
         }
@@ -490,7 +565,10 @@ impl AnalyzeTarget {
 
         let mut policy_weights = HashMap::new();
         for row in rows {
-            policy_weights.insert(row.policy as i32, row.weight);
+            let Ok(policy) = i32::try_from(row.policy) else {
+                continue;
+            };
+            policy_weights.insert(policy, row.weight);
         }
         if policy_weights.is_empty() {
             return Ok(UpdateOutcome::Skipped);
@@ -529,17 +607,20 @@ impl UprobeHandler {
     }
 
     fn take_ring(&mut self) -> Result<RingBuf<MapData>> {
-        let ring: RingBuf<MapData> = RingBuf::try_from(self.bpf.take_map("FRAME_RING").unwrap())?;
+        let map = self
+            .bpf
+            .take_map(RING_BUF_MAP)
+            .ok_or_else(|| anyhow!("bpf map `{RING_BUF_MAP}` not found"))?;
+        let ring: RingBuf<MapData> = RingBuf::try_from(map)?;
         Ok(ring)
     }
 
-    fn bpf_mut(&mut self) -> &mut Ebpf {
+    const fn bpf_mut(&mut self) -> &mut Ebpf {
         &mut self.bpf
     }
 
     fn get_uprobe_program(&mut self) -> Result<&mut UProbe> {
-        let program: &mut UProbe = self.bpf.program_mut("frame_point").unwrap().try_into()?;
-        Ok(program)
+        bpf_program(&mut self.bpf, FRAME_PROGRAM)
     }
 }
 
@@ -560,7 +641,7 @@ fn load_bpf() -> Result<Ebpf> {
 }
 
 fn attach_frame_uprobe(bpf: &mut Ebpf, pid: i32, cfg: &AnalyzerConfig) -> Result<()> {
-    let program: &mut UProbe = bpf.program_mut("frame_point").unwrap().try_into()?;
+    let program: &mut UProbe = bpf_program(bpf, FRAME_PROGRAM)?;
     program.load()?;
     let pid = NonZeroU32::new(pid.try_into().map_err(|_| anyhow!("invalid pid: {pid}"))?)
         .ok_or_else(|| anyhow!("invalid pid: {pid}"))?;
@@ -597,17 +678,17 @@ fn attach_frame_uprobe(bpf: &mut Ebpf, pid: i32, cfg: &AnalyzerConfig) -> Result
 
     let last_err = last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string());
 
-    Err(anyhow!("attach frame_point failed: {}", last_err))
+    Err(anyhow!("attach frame_point failed: {last_err}"))
 }
 
 fn attach_sched_tracepoints(bpf: &mut Ebpf) -> Result<()> {
-    let program: &mut TracePoint = bpf.program_mut("sched_switch").unwrap().try_into()?;
+    let program: &mut TracePoint = bpf_program(bpf, "sched_switch")?;
     program.load()?;
     program
         .attach("sched", "sched_switch")
         .map_err(|e| anyhow!("attach sched:sched_switch failed: {e}"))?;
 
-    let program: &mut TracePoint = bpf.program_mut("sched_wakeup").unwrap().try_into()?;
+    let program: &mut TracePoint = bpf_program(bpf, "sched_wakeup")?;
     program.load()?;
     program
         .attach("sched", "sched_wakeup")
@@ -620,8 +701,7 @@ fn attach_futex_tracepoints(bpf: &mut Ebpf) -> Result<()> {
     if let Some((enter_evt, exit_evt)) = find_futex_syscall_pair() {
         let fast_result = (|| -> Result<()> {
             let exit_link = {
-                let program: &mut TracePoint =
-                    bpf.program_mut("sys_exit_futex").unwrap().try_into()?;
+                let program: &mut TracePoint = bpf_program(bpf, "sys_exit_futex")?;
                 program.load()?;
                 program
                     .attach("syscalls", exit_evt)
@@ -629,8 +709,7 @@ fn attach_futex_tracepoints(bpf: &mut Ebpf) -> Result<()> {
             };
 
             let enter_result = {
-                let program: &mut TracePoint =
-                    bpf.program_mut("sys_enter_futex").unwrap().try_into()?;
+                let program: &mut TracePoint = bpf_program(bpf, "sys_enter_futex")?;
                 program.load()?;
                 program
                     .attach("syscalls", enter_evt)
@@ -638,8 +717,7 @@ fn attach_futex_tracepoints(bpf: &mut Ebpf) -> Result<()> {
             };
 
             if let Err(err) = enter_result {
-                let program: &mut TracePoint =
-                    bpf.program_mut("sys_exit_futex").unwrap().try_into()?;
+                let program: &mut TracePoint = bpf_program(bpf, "sys_exit_futex")?;
                 let _ = program.detach(exit_link);
                 return Err(err);
             }
@@ -656,13 +734,13 @@ fn attach_futex_tracepoints(bpf: &mut Ebpf) -> Result<()> {
         }
     }
 
-    let program: &mut TracePoint = bpf.program_mut("raw_sys_enter").unwrap().try_into()?;
+    let program: &mut TracePoint = bpf_program(bpf, "raw_sys_enter")?;
     program.load()?;
     program
         .attach("raw_syscalls", "sys_enter")
         .map_err(|e| anyhow!("attach raw_syscalls:sys_enter failed: {e}"))?;
 
-    let program: &mut TracePoint = bpf.program_mut("raw_sys_exit").unwrap().try_into()?;
+    let program: &mut TracePoint = bpf_program(bpf, "raw_sys_exit")?;
     program.load()?;
     program
         .attach("raw_syscalls", "sys_exit")
@@ -703,20 +781,16 @@ fn tracepoint_exists(category: &str, name: &str) -> bool {
 }
 
 fn init_dag_bank(ebpf: &mut Ebpf) -> Result<()> {
-    let mut frame_id: Array<&mut MapData, u64> =
-        Array::try_from(ebpf.map_mut("FRAME_ID").unwrap())?;
+    let mut frame_id: Array<&mut MapData, u64> = bpf_map(ebpf, "FRAME_ID")?;
     frame_id.set(0, &0u64, 0)?;
 
-    let mut sample_active: Array<&mut MapData, u32> =
-        Array::try_from(ebpf.map_mut("SAMPLE_ACTIVE").unwrap())?;
+    let mut sample_active: Array<&mut MapData, u32> = bpf_map(ebpf, "SAMPLE_ACTIVE")?;
     sample_active.set(0, &0u32, 0)?;
 
-    let mut dag_active_bank: Array<&mut MapData, u32> =
-        Array::try_from(ebpf.map_mut("DAG_ACTIVE_BANK").unwrap())?;
+    let mut dag_active_bank: Array<&mut MapData, u32> = bpf_map(ebpf, "DAG_ACTIVE_BANK")?;
     dag_active_bank.set(0, &0u32, 0)?;
 
-    let mut bank_frame_id: Array<&mut MapData, u64> =
-        Array::try_from(ebpf.map_mut("BANK_FRAME_ID").unwrap())?;
+    let mut bank_frame_id: Array<&mut MapData, u64> = bpf_map(ebpf, "BANK_FRAME_ID")?;
     for bank in 0..DAG_BANKS {
         bank_frame_id.set(bank, &0u64, 0)?;
     }
@@ -725,8 +799,7 @@ fn init_dag_bank(ebpf: &mut Ebpf) -> Result<()> {
 }
 
 fn init_cpu_policy_filters(ebpf: &mut Ebpf, cpu_policy: &HashMap<u32, u32>) -> Result<()> {
-    let mut cpu_to_policy: Array<&mut MapData, u32> =
-        Array::try_from(ebpf.map_mut("CPU_TO_POLICY").unwrap())?;
+    let mut cpu_to_policy: Array<&mut MapData, u32> = bpf_map(ebpf, "CPU_TO_POLICY")?;
 
     for cpu in 0..MAX_CPUS {
         cpu_to_policy.set(cpu, &INVALID_POLICY, 0)?;
@@ -742,13 +815,11 @@ fn init_cpu_policy_filters(ebpf: &mut Ebpf, cpu_policy: &HashMap<u32, u32>) -> R
 }
 
 fn init_target_filters(ebpf: &mut Ebpf, pid: Option<u32>) -> Result<()> {
-    let mut target_tgid: Array<&mut MapData, u32> =
-        Array::try_from(ebpf.map_mut("TARGET_TGID").unwrap())?;
+    let mut target_tgid: Array<&mut MapData, u32> = bpf_map(ebpf, "TARGET_TGID")?;
     let tgid = pid.unwrap_or(0);
     target_tgid.set(0, &tgid, 0)?;
 
-    let mut target_tids: UserHashMap<&mut MapData, u32, u8> =
-        UserHashMap::try_from(ebpf.map_mut("TARGET_TIDS").unwrap())?;
+    let mut target_tids: UserHashMap<&mut MapData, u32, u8> = bpf_map(ebpf, "TARGET_TIDS")?;
     for tid in list_task_tids(tgid)? {
         let _ = target_tids.insert(&tid, &1u8, 0);
     }
@@ -760,8 +831,7 @@ fn refresh_target_tids(ebpf: &mut Ebpf, pid: u32) -> Result<()> {
     let tids = list_task_tids(pid)?;
     let live: HashSet<u32> = tids.iter().copied().collect();
 
-    let mut target_tids: UserHashMap<&mut MapData, u32, u8> =
-        UserHashMap::try_from(ebpf.map_mut("TARGET_TIDS").unwrap())?;
+    let mut target_tids: UserHashMap<&mut MapData, u32, u8> = bpf_map(ebpf, "TARGET_TIDS")?;
 
     let mut stale = Vec::new();
     for item in target_tids.keys() {
@@ -797,40 +867,44 @@ fn list_task_tids(pid: u32) -> Result<Vec<u32>> {
     Ok(tids)
 }
 
+/// 纳秒累加值。字段名不再带 `_ns` 后缀，单位由该别名承担。
+type Ns = u64;
+
 #[derive(Default)]
 struct DagFrame {
-    thread_exec_ns: HashMap<u32, u64>,
-    thread_rq_delay_ns: HashMap<u32, u64>,
-    thread_futex_wait_ns: HashMap<u32, u64>,
-    thread_policy_exec_ns: HashMap<(u32, u32), u64>,
-    thread_policy_rq_delay_ns: HashMap<(u32, u32), u64>,
-    thread_policy_futex_wait_ns: HashMap<(u32, u32), u64>,
-    edges_ns: HashMap<(u32, u32), u64>,
+    thread_exec: HashMap<u32, Ns>,
+    thread_rq_delay: HashMap<u32, Ns>,
+    thread_futex_wait: HashMap<u32, Ns>,
+    thread_policy_exec: HashMap<(u32, u32), Ns>,
+    thread_policy_rq_delay: HashMap<(u32, u32), Ns>,
+    thread_policy_futex_wait: HashMap<(u32, u32), Ns>,
+    edges: HashMap<(u32, u32), Ns>,
 }
 
 impl DagFrame {
     fn clear(&mut self) {
-        self.thread_exec_ns.clear();
-        self.thread_rq_delay_ns.clear();
-        self.thread_futex_wait_ns.clear();
-        self.thread_policy_exec_ns.clear();
-        self.thread_policy_rq_delay_ns.clear();
-        self.thread_policy_futex_wait_ns.clear();
-        self.edges_ns.clear();
+        self.thread_exec.clear();
+        self.thread_rq_delay.clear();
+        self.thread_futex_wait.clear();
+        self.thread_policy_exec.clear();
+        self.thread_policy_rq_delay.clear();
+        self.thread_policy_futex_wait.clear();
+        self.edges.clear();
     }
 
     fn thread_total_ns(&self, tid: u32) -> u64 {
-        self.thread_exec_ns.get(&tid).copied().unwrap_or(0)
-            + self.thread_rq_delay_ns.get(&tid).copied().unwrap_or(0)
-            + self.thread_futex_wait_ns.get(&tid).copied().unwrap_or(0)
+        self.thread_exec.get(&tid).copied().unwrap_or(0)
+            + self.thread_rq_delay.get(&tid).copied().unwrap_or(0)
+            + self.thread_futex_wait.get(&tid).copied().unwrap_or(0)
     }
 }
 
+/// 按 policy 聚合的三个纳秒维度，与 `DagFrame` 的线程维度一一对应。
 #[derive(Default)]
 struct FrameStats {
-    policy_exec_ns: HashMap<u32, u64>,
-    policy_rq_delay_ns: HashMap<u32, u64>,
-    policy_futex_wait_ns: HashMap<u32, u64>,
+    exec: HashMap<u32, Ns>,
+    rq_delay: HashMap<u32, Ns>,
+    futex_wait: HashMap<u32, Ns>,
 }
 
 impl FrameStats {
@@ -886,7 +960,7 @@ fn collect_dag_frame(
         ebpf,
         edge_name,
         edge_map_fd,
-        &mut frame.edges_ns,
+        &mut frame.edges,
         keys_buf,
         edge_value_buf,
         edge_batch_enabled,
@@ -896,8 +970,7 @@ fn collect_dag_frame(
 }
 
 fn read_bank_frame_id(ebpf: &mut Ebpf, bank: u32) -> Result<u64> {
-    let bank_frame_id: Array<&mut MapData, u64> =
-        Array::try_from(ebpf.map_mut("BANK_FRAME_ID").unwrap())?;
+    let bank_frame_id: Array<&mut MapData, u64> = bpf_map(ebpf, "BANK_FRAME_ID")?;
     Ok(bank_frame_id.get(&bank, 0).unwrap_or(0))
 }
 
@@ -918,7 +991,7 @@ fn pull_tid_policy_stats_map(
                     *batch_enabled = false;
                 }
                 Err(err) => {
-                    return Err(anyhow!("batch drain failed for {map_name}: {}", err));
+                    return Err(anyhow!("batch drain failed for {map_name}: {err}"));
                 }
             }
         } else {
@@ -926,14 +999,12 @@ fn pull_tid_policy_stats_map(
         }
     }
 
-    let mut map: UserHashMap<&mut MapData, u64, DagThreadMetrics> =
-        UserHashMap::try_from(ebpf.map_mut(map_name).unwrap())?;
+    let mut map: UserHashMap<&mut MapData, u64, DagThreadMetrics> = bpf_map(ebpf, map_name)?;
 
     keys_buf.clear();
-    for item in map.iter() {
+    for item in &map {
         let (k, metrics) = item?;
-        let tid = (k >> 32) as u32;
-        let policy = k as u32;
+        let (tid, policy) = split_key(k);
         append_tid_policy_metrics(frame, tid, policy, metrics);
         keys_buf.push(k);
     }
@@ -963,7 +1034,7 @@ fn pull_edge_map(
                     *batch_enabled = false;
                 }
                 Err(err) => {
-                    return Err(anyhow!("batch drain failed for {map_name}: {}", err));
+                    return Err(anyhow!("batch drain failed for {map_name}: {err}"));
                 }
             }
         } else {
@@ -971,14 +1042,12 @@ fn pull_edge_map(
         }
     }
 
-    let mut map: UserHashMap<&mut MapData, u64, u64> =
-        UserHashMap::try_from(ebpf.map_mut(map_name).unwrap())?;
+    let mut map: UserHashMap<&mut MapData, u64, u64> = bpf_map(ebpf, map_name)?;
 
     keys_buf.clear();
-    for item in map.iter() {
+    for item in &map {
         let (k, v) = item?;
-        let pred = (k >> 32) as u32;
-        let succ = k as u32;
+        let (pred, succ) = split_key(k);
         out.insert((pred, succ), v);
         keys_buf.push(k);
     }
@@ -991,7 +1060,7 @@ fn pull_edge_map(
     Ok(())
 }
 
-fn dag_bank_map_names(bank: u32) -> Option<(&'static str, &'static str)> {
+const fn dag_bank_map_names(bank: u32) -> Option<(&'static str, &'static str)> {
     match bank {
         0 => Some(("DAG_THREAD_POLICY_STATS_0", "DAG_EDGE_0")),
         1 => Some(("DAG_THREAD_POLICY_STATS_1", "DAG_EDGE_1")),
@@ -1015,14 +1084,13 @@ fn collect_dag_bank_fds(ebpf: &mut Ebpf) -> Result<(Vec<RawFd>, Vec<RawFd>)> {
 
         let stats_fd = {
             let stats_map: UserHashMap<&mut MapData, u64, DagThreadMetrics> =
-                UserHashMap::try_from(ebpf.map_mut(stats_name).unwrap())?;
+                bpf_map(ebpf, stats_name)?;
             stats_map.map().fd().as_fd().as_raw_fd()
         };
         stats_fds.push(stats_fd);
 
         let edge_fd = {
-            let edge_map: UserHashMap<&mut MapData, u64, u64> =
-                UserHashMap::try_from(ebpf.map_mut(edge_name).unwrap())?;
+            let edge_map: UserHashMap<&mut MapData, u64, u64> = bpf_map(ebpf, edge_name)?;
             edge_map.map().fd().as_fd().as_raw_fd()
         };
         edge_fds.push(edge_fd);
@@ -1038,21 +1106,21 @@ fn append_tid_policy_metrics(
     metrics: DagThreadMetrics,
 ) {
     if metrics.exec_ns > 0 {
-        add_u64(&mut frame.thread_exec_ns, tid, metrics.exec_ns);
+        add_u64(&mut frame.thread_exec, tid, metrics.exec_ns);
         frame
-            .thread_policy_exec_ns
+            .thread_policy_exec
             .insert((tid, policy), metrics.exec_ns);
     }
     if metrics.rq_delay_ns > 0 {
-        add_u64(&mut frame.thread_rq_delay_ns, tid, metrics.rq_delay_ns);
+        add_u64(&mut frame.thread_rq_delay, tid, metrics.rq_delay_ns);
         frame
-            .thread_policy_rq_delay_ns
+            .thread_policy_rq_delay
             .insert((tid, policy), metrics.rq_delay_ns);
     }
     if metrics.futex_wait_ns > 0 {
-        add_u64(&mut frame.thread_futex_wait_ns, tid, metrics.futex_wait_ns);
+        add_u64(&mut frame.thread_futex_wait, tid, metrics.futex_wait_ns);
         frame
-            .thread_policy_futex_wait_ns
+            .thread_policy_futex_wait
             .insert((tid, policy), metrics.futex_wait_ns);
     }
 }
@@ -1084,8 +1152,7 @@ fn drain_tid_policy_stats_batch(
 
         for idx in 0..count {
             let key = keys_buf[idx];
-            let tid = (key >> 32) as u32;
-            let policy = key as u32;
+            let (tid, policy) = split_key(key);
             append_tid_policy_metrics(frame, tid, policy, values_buf[idx]);
         }
 
@@ -1125,8 +1192,7 @@ fn drain_edge_map_batch(
 
         for idx in 0..count {
             let key = keys_buf[idx];
-            let pred = (key >> 32) as u32;
-            let succ = key as u32;
+            let (pred, succ) = split_key(key);
             out.insert((pred, succ), values_buf[idx]);
         }
 
@@ -1151,6 +1217,14 @@ struct BpfMapBatchAttr {
     flags: u64,
 }
 
+/// 把 `bpf()` 批处理属性的整型字段转换错误包装成 `InvalidInput`。
+///
+/// 这些值来自缓冲区长度和文件描述符，正常范围内不会失败；一旦失败说明调用方
+/// 传了非法参数，属于「永远不会发生但必须处理」的分支。
+fn invalid_batch_input(err: std::num::TryFromIntError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, err)
+}
+
 fn bpf_map_lookup_and_delete_batch<V: Copy>(
     map_fd: RawFd,
     in_batch: Option<&u64>,
@@ -1160,12 +1234,12 @@ fn bpf_map_lookup_and_delete_batch<V: Copy>(
 ) -> io::Result<(usize, bool)> {
     debug_assert_eq!(keys.len(), values.len());
     let mut attr = BpfMapBatchAttr {
-        in_batch: in_batch.map_or(0, |token| token as *const u64 as u64),
-        out_batch: out_batch as *mut u64 as u64,
+        in_batch: in_batch.map_or(0, |token| std::ptr::from_ref::<u64>(token) as u64),
+        out_batch: std::ptr::from_mut::<u64>(out_batch) as u64,
         keys: keys.as_mut_ptr() as u64,
         values: values.as_mut_ptr() as u64,
-        count: keys.len() as u32,
-        map_fd: map_fd as u32,
+        count: u32::try_from(keys.len()).map_err(invalid_batch_input)?,
+        map_fd: u32::try_from(map_fd).map_err(invalid_batch_input)?,
         elem_flags: 0,
         flags: 0,
     };
@@ -1173,8 +1247,8 @@ fn bpf_map_lookup_and_delete_batch<V: Copy>(
     let ret = unsafe {
         libc::syscall(
             libc::SYS_bpf,
-            BPF_MAP_LOOKUP_AND_DELETE_BATCH as libc::c_long,
-            &mut attr as *mut BpfMapBatchAttr as *mut libc::c_void,
+            libc::c_long::from(BPF_MAP_LOOKUP_AND_DELETE_BATCH),
+            (&raw mut attr).cast::<libc::c_void>(),
             std::mem::size_of::<BpfMapBatchAttr>(),
         )
     };
@@ -1206,7 +1280,7 @@ fn infer_critical_subgraph(
     let mut succ: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
     let mut pred: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
 
-    for ((pred_tid, succ_tid), edge_ns) in &frame.edges_ns {
+    for ((pred_tid, succ_tid), edge_ns) in &frame.edges {
         succ.entry(*pred_tid)
             .or_default()
             .push((*succ_tid, *edge_ns));
@@ -1453,29 +1527,29 @@ fn critical_subgraph_to_frame_stats(
 ) -> FrameStats {
     let mut out = FrameStats::new();
 
-    for ((tid, policy), value) in &frame.thread_policy_exec_ns {
+    for ((tid, policy), value) in &frame.thread_policy_exec {
         if let Some(weight) = subgraph.node_weights.get(tid) {
-            let weighted = (*value as f64 * *weight).round() as u64;
+            let weighted = scale_ns(*value, *weight);
             if weighted > 0 {
-                add_u64(&mut out.policy_exec_ns, *policy, weighted);
+                add_u64(&mut out.exec, *policy, weighted);
             }
         }
     }
 
-    for ((tid, policy), value) in &frame.thread_policy_rq_delay_ns {
+    for ((tid, policy), value) in &frame.thread_policy_rq_delay {
         if let Some(weight) = subgraph.node_weights.get(tid) {
-            let weighted = (*value as f64 * *weight).round() as u64;
+            let weighted = scale_ns(*value, *weight);
             if weighted > 0 {
-                add_u64(&mut out.policy_rq_delay_ns, *policy, weighted);
+                add_u64(&mut out.rq_delay, *policy, weighted);
             }
         }
     }
 
-    for ((tid, policy), value) in &frame.thread_policy_futex_wait_ns {
+    for ((tid, policy), value) in &frame.thread_policy_futex_wait {
         if let Some(weight) = subgraph.node_weights.get(tid) {
-            let weighted = (*value as f64 * *weight).round() as u64;
+            let weighted = scale_ns(*value, *weight);
             if weighted > 0 {
-                add_u64(&mut out.policy_futex_wait_ns, *policy, weighted);
+                add_u64(&mut out.futex_wait, *policy, weighted);
             }
         }
     }
@@ -1499,11 +1573,11 @@ fn analyze_cluster_weights(
     let mut rows = Vec::with_capacity(policies.len());
 
     for policy in policies {
-        let exec = *frame.policy_exec_ns.get(policy).unwrap_or(&0);
-        let rq = *frame.policy_rq_delay_ns.get(policy).unwrap_or(&0);
-        let raw_score = exec_weight * exec as f64 + rq_weight * rq as f64;
+        let exec = *frame.exec.get(policy).unwrap_or(&0);
+        let rq = *frame.rq_delay.get(policy).unwrap_or(&0);
+        let raw_score = rq_weight.mul_add(rq as f64, exec_weight * exec as f64);
         let prev = *ema_scores.get(policy).unwrap_or(&0.0);
-        let smooth_raw = ema_lambda * prev + (1.0 - ema_lambda) * raw_score;
+        let smooth_raw = (1.0 - ema_lambda).mul_add(raw_score, ema_lambda * prev);
         ema_scores.insert(*policy, smooth_raw);
         let capacity = policy_capacity.get(policy).copied().unwrap_or(1.0).max(1.0);
         let smooth_norm = smooth_raw / capacity;
@@ -1547,7 +1621,7 @@ fn normalize_weights(rows: &mut [PolicyWeightRow], min_cluster_weight: f64, norm
             uniform
         };
 
-        row.weight = (1.0 - norm_mix) * p_raw + norm_mix * p_norm;
+        row.weight = norm_mix.mul_add(p_norm, (1.0 - norm_mix) * p_raw);
     }
 
     let sum_mix: f64 = rows.iter().map(|r| r.weight).sum();
@@ -1612,7 +1686,7 @@ fn load_cpu_policy_map() -> Result<HashMap<u32, u32>> {
     Ok(map)
 }
 
-fn load_policy_capacity(cpu_policy: &HashMap<u32, u32>) -> Result<HashMap<u32, f64>> {
+fn load_policy_capacity(cpu_policy: &HashMap<u32, u32>) -> HashMap<u32, f64> {
     let mut cpu_count: HashMap<u32, u32> = HashMap::new();
     for policy in cpu_policy.values() {
         cpu_count
@@ -1623,7 +1697,7 @@ fn load_policy_capacity(cpu_policy: &HashMap<u32, u32>) -> Result<HashMap<u32, f
 
     let mut cap = HashMap::new();
     for policy in sorted_policies(cpu_policy) {
-        let count = *cpu_count.get(&policy).unwrap_or(&1) as f64;
+        let count = f64::from(*cpu_count.get(&policy).unwrap_or(&1));
         let path = format!("/sys/devices/system/cpu/cpufreq/policy{policy}/cpuinfo_max_freq");
         let freq_khz = fs::read_to_string(&path)
             .ok()
@@ -1637,7 +1711,7 @@ fn load_policy_capacity(cpu_policy: &HashMap<u32, u32>) -> Result<HashMap<u32, f
         cap.insert(policy, c.max(1.0));
     }
 
-    Ok(cap)
+    cap
 }
 
 fn sorted_policies(cpu_policy: &HashMap<u32, u32>) -> Vec<u32> {
@@ -1655,11 +1729,12 @@ fn add_u64(map: &mut HashMap<u32, u64>, key: u32, delta: u64) {
 }
 
 fn event_to_pid(event: &MioEvent) -> Pid {
-    let token = event.token();
-    let Token(pid) = token;
-    pid as Pid
+    let Token(raw) = event.token();
+    // token 是由 `pid as usize` 写入的（见 `register_poll`），PID 恒为正数，
+    // 回读时转换失败只可能是 FPID 异常，返回 0 让调用方按无效 pid 忽略。
+    i32::try_from(raw).unwrap_or_default()
 }
 
-fn trans(buf: &[u8]) -> Event {
+const fn trans(buf: &[u8]) -> Event {
     unsafe { ptr::read_unaligned(buf.as_ptr().cast::<Event>()) }
 }

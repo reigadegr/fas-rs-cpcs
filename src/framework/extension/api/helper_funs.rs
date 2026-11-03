@@ -17,10 +17,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Context;
 #[cfg(debug_assertions)]
 use log::debug;
 use log::warn;
+use parking_lot::Mutex;
 
 use crate::cpu_common::{
     EXTRA_POLICY_MAP, IGNORE_MAP,
@@ -29,15 +29,21 @@ use crate::cpu_common::{
 
 static WARNING_FLAG: AtomicBool = AtomicBool::new(false);
 
+/// 取出某个 policy 的约束槽位。
+///
+/// `EXTRA_POLICY_MAP` 在 [`crate::cpu_common::Controller::new`] 中初始化；取不到说明
+/// 初始化未完成，或者插件传入了当前设备上不存在的 policy。这些函数由 Lua 回调
+/// 直接调用，出错时记录告警并跳过，比 panic 掉整个守护进程更合适。
+fn extra_policy_slot(policy: i32) -> Option<&'static Mutex<ExtraPolicy>> {
+    EXTRA_POLICY_MAP.get()?.get(&policy)
+}
+
 pub fn remove_extra_policy(policy: i32) {
-    *EXTRA_POLICY_MAP
-        .get()
-        .context("EXTRA_POLICY_MAP not initialized")
-        .unwrap()
-        .get(&policy)
-        .context("CPU Policy not found")
-        .unwrap()
-        .lock() = ExtraPolicy::None;
+    let Some(slot) = extra_policy_slot(policy) else {
+        warn!("Policy {policy} not found, cannot remove extra policy");
+        return;
+    };
+    *slot.lock() = ExtraPolicy::None;
 }
 
 pub fn set_extra_policy_abs(policy: i32, min: Option<isize>, max: Option<isize>) {
@@ -47,17 +53,14 @@ pub fn set_extra_policy_abs(policy: i32, min: Option<isize>, max: Option<isize>)
         ExtraPolicy::AbsRangeBound(AbsRangeBound { min, max })
     };
 
-    *EXTRA_POLICY_MAP
-        .get()
-        .context("EXTRA_POLICY_MAP not initialized")
-        .unwrap()
-        .get(&policy)
-        .context("CPU Policy not found")
-        .unwrap()
-        .lock() = extra_policy;
+    let Some(slot) = extra_policy_slot(policy) else {
+        warn!("Policy {policy} not found, cannot set absolute range bound");
+        return;
+    };
+    *slot.lock() = extra_policy;
 
     #[cfg(debug_assertions)]
-    debug!("EXTRA_POLICY_MAP: {:?}", EXTRA_POLICY_MAP.get().unwrap());
+    debug!("EXTRA_POLICY_MAP: {:?}", EXTRA_POLICY_MAP.get());
 }
 
 pub fn set_extra_policy_rel(
@@ -76,17 +79,14 @@ pub fn set_extra_policy_rel(
         })
     };
 
-    *EXTRA_POLICY_MAP
-        .get()
-        .context("EXTRA_POLICY_MAP not initialized")
-        .unwrap()
-        .get(&policy)
-        .context("CPU Policy not found")
-        .unwrap()
-        .lock() = extra_policy;
+    let Some(slot) = extra_policy_slot(policy) else {
+        warn!("Policy {policy} not found, cannot set relative range bound");
+        return;
+    };
+    *slot.lock() = extra_policy;
 
     #[cfg(debug_assertions)]
-    debug!("EXTRA_POLICY_MAP: {:?}", EXTRA_POLICY_MAP.get().unwrap());
+    debug!("EXTRA_POLICY_MAP: {:?}", EXTRA_POLICY_MAP.get());
 }
 
 pub fn set_policy_freq_offset(_: i32, _: isize) {
@@ -99,11 +99,9 @@ pub fn set_policy_freq_offset(_: i32, _: isize) {
 }
 
 pub fn set_ignore_policy(policy: i32, val: bool) {
-    IGNORE_MAP
-        .get()
-        .unwrap()
-        .get(&policy)
-        .ok_or_else(|| mlua::Error::runtime("Policy Not Found!"))
-        .unwrap()
-        .store(val, Ordering::Release);
+    let Some(flag) = IGNORE_MAP.get().and_then(|map| map.get(&policy)) else {
+        warn!("Policy {policy} not found, cannot set ignore flag");
+        return;
+    };
+    flag.store(val, Ordering::Release);
 }

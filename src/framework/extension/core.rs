@@ -15,7 +15,13 @@
 // You should have received a copy of the GNU General Public License along
 // with fas-rs. If not, see <https://www.gnu.org/licenses/>.
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::mpsc::Receiver, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::Duration,
+};
 
 use inotify::{Inotify, WatchMask};
 use log::{debug, error, info};
@@ -31,15 +37,21 @@ pub type ExtensionMap = HashMap<PathBuf, Lua>;
 
 pub fn thread(rx: &Receiver<Box<dyn Api>>) {
     let mut extensions = load_extensions_or_empty();
-    let mut inotify = Inotify::init().unwrap();
 
-    inotify
-        .watches()
-        .add(
-            EXTENSIONS_PATH,
-            WatchMask::CLOSE_WRITE | WatchMask::CREATE | WatchMask::DELETE,
-        )
-        .unwrap();
+    let Ok(mut inotify) = Inotify::init() else {
+        error!("Failed to init inotify, extension hot reload is unavailable");
+        run_without_reload(rx, &extensions);
+        return;
+    };
+
+    if let Err(e) = inotify.watches().add(
+        EXTENSIONS_PATH,
+        WatchMask::CLOSE_WRITE | WatchMask::CREATE | WatchMask::DELETE,
+    ) {
+        error!("Failed to watch {EXTENSIONS_PATH}: {e}, extension hot reload is unavailable");
+        run_without_reload(rx, &extensions);
+        return;
+    }
 
     loop {
         if need_update(&mut inotify) {
@@ -48,6 +60,17 @@ pub fn thread(rx: &Receiver<Box<dyn Api>>) {
 
         if let Ok(trigger) = rx.recv_timeout(Duration::from_secs(1)) {
             trigger.handle_api(&extensions);
+        }
+    }
+}
+
+/// 热重载不可用时的降级路径：只保留启动时加载的扩展，不再感知文件变化。
+fn run_without_reload(rx: &Receiver<Box<dyn Api>>, extensions: &ExtensionMap) {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(trigger) => trigger.handle_api(extensions),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -64,8 +87,11 @@ fn load_extensions() -> Result<ExtensionMap> {
     let mut map: ExtensionMap = HashMap::new();
 
     for file in fs::read_dir(EXTENSIONS_PATH)?
-        .map(std::result::Result::unwrap)
-        .filter(|f| f.file_type().unwrap().is_file() && f.path().extension().unwrap() == "lua")
+        .filter_map(std::result::Result::ok)
+        .filter(|f| {
+            f.file_type().is_ok_and(|t| t.is_file())
+                && f.path().extension().is_some_and(|ext| ext == "lua")
+        })
     {
         let lua = Lua::new();
         let path = file.path();

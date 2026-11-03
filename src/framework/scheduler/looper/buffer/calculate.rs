@@ -63,7 +63,12 @@ impl Buffer {
             .sum::<Duration>()
             .saturating_add(self.frametime_state.additional_frametime);
 
-        let divisor = take_count.min(frametime_count).try_into().unwrap();
+        let Some(divisor) = u32::try_from(take_count.min(frametime_count))
+            .ok()
+            .filter(|count| *count > 0)
+        else {
+            return Duration::ZERO;
+        };
         total_time.checked_div(divisor).unwrap_or(Duration::ZERO)
     }
 

@@ -41,7 +41,9 @@ impl AnalyzeTarget {
     }
 
     pub fn update(&mut self) -> Option<Duration> {
-        let mut ring = self.uprobe.ring().unwrap();
+        // ring buffer 取不到（map 丢失或类型不符）时视为本轮没有帧数据。
+        // 这里刻意不 panic：本函数在调度线程里每轮调用，崩溃会带走整个分析线程。
+        let mut ring = self.uprobe.ring().ok()?;
         let item = ring.next()?;
         let event = unsafe { trans(&item) };
 

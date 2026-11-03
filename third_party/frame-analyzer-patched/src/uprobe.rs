@@ -29,6 +29,10 @@ use crate::{
     error::{AnalyzerError, Result},
 };
 
+/// eBPF 程序与 map 的名字，需与 `frame-analyzer-ebpf` 中的声明保持一致。
+const PROGRAM_NAME: &str = "frame_analyzer_ebpf";
+const RING_BUF_MAP: &str = "RING_BUF";
+
 pub struct UprobeHandler {
     bpf: Ebpf,
 }
@@ -45,7 +49,10 @@ impl UprobeHandler {
     pub fn attach_app(pid: i32) -> Result<Self> {
         let mut bpf = load_bpf()?;
 
-        let program: &mut UProbe = bpf.program_mut("frame_analyzer_ebpf").unwrap().try_into()?;
+        let program: &mut UProbe = bpf
+            .program_mut(PROGRAM_NAME)
+            .ok_or_else(|| AnalyzerError::ProgramNotFound(PROGRAM_NAME.to_owned()))?
+            .try_into()?;
         program.load()?;
         let pid = NonZeroU32::new(pid as u32).ok_or(AnalyzerError::AppNotFound)?;
         program.attach(
@@ -64,15 +71,19 @@ impl UprobeHandler {
     }
 
     pub fn ring(&mut self) -> Result<RingBuf<&mut MapData>> {
-        let ring: RingBuf<&mut MapData> = RingBuf::try_from(self.bpf.map_mut("RING_BUF").unwrap())?;
+        let ring: RingBuf<&mut MapData> = RingBuf::try_from(
+            self.bpf
+                .map_mut(RING_BUF_MAP)
+                .ok_or_else(|| AnalyzerError::MapNotFound(RING_BUF_MAP.to_owned()))?,
+        )?;
         Ok(ring)
     }
 
     fn get_program(&mut self) -> Result<&mut UProbe> {
         let program: &mut UProbe = self
             .bpf
-            .program_mut("frame_analyzer_ebpf")
-            .unwrap()
+            .program_mut(PROGRAM_NAME)
+            .ok_or_else(|| AnalyzerError::ProgramNotFound(PROGRAM_NAME.to_owned()))?
             .try_into()?;
         Ok(program)
     }

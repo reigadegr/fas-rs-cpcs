@@ -71,7 +71,7 @@ fn make_relative_path(root: &Path, current: &Path) -> PathBuf {
                 break;
             }
         } else {
-            result.push(current_path_component)
+            result.push(current_path_component);
         }
     }
     result

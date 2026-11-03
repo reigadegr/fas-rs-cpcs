@@ -168,7 +168,7 @@ fn build(release: bool, verbose: bool) -> Result<()> {
         .compression_level(Some(9));
     zip_create_from_directory_with_options(&package_path, &temp_dir, |_| options)?;
 
-    println!("fas-rs built successfully: {:?}", package_path);
+    println!("fas-rs built successfully: {}", package_path.display());
 
     Ok(())
 }
@@ -286,8 +286,8 @@ fn output_root_dir() -> Result<PathBuf> {
     let fallback = Path::new("target").join("xtask-output");
     ensure_writable_dir(&fallback)?;
     println!(
-        "output/ not writable, falling back to {:?}",
-        fallback.as_path()
+        "output/ not writable, falling back to {}",
+        fallback.display()
     );
     Ok(fallback)
 }

@@ -80,7 +80,8 @@ struct CpcsState {
     desired: Arc<Mutex<HashSet<i32>>>,
     generation: Arc<AtomicU64>,
     latest: Arc<Mutex<HashMap<i32, TimedCpcsWeights>>>,
-    worker: thread::Thread,
+    /// 线程创建失败时为 `None`，此时 cpcs 分析功能不可用。
+    worker: Option<thread::Thread>,
 }
 
 struct ControllerState {
@@ -129,7 +130,10 @@ impl Looper {
             config,
             node,
             extension,
-            therminal: Thermal::new().unwrap(),
+            therminal: Thermal::new().unwrap_or_else(|e| {
+                warn!("Failed to init thermal monitor, temperature control disabled: {e}");
+                Thermal::empty()
+            }),
             windows_watcher: TopAppsWatcher::new(),
             cleaner: Cleaner::new(),
             fas_state: FasState {
@@ -190,10 +194,12 @@ impl Looper {
             self.fas_state.mode = new_mode;
 
             if self.fas_state.working_state == State::Working {
-                self.controller_state.controller.init_game(
-                    self.fas_state.buffer.as_ref().unwrap().package_info.pid,
-                    &self.extension,
-                );
+                let Some(pid) = self.fas_state.buffer.as_ref().map(|b| b.package_info.pid) else {
+                    return;
+                };
+                self.controller_state
+                    .controller
+                    .init_game(pid, &self.extension);
                 self.controller_state.error_ratio_ema = None;
             }
         }
@@ -356,13 +362,16 @@ impl Looper {
             }
             State::Waiting => {
                 if self.fas_state.delay_timer.elapsed() > DELAY_TIME {
+                    let Some(pid) = self.fas_state.buffer.as_ref().map(|b| b.package_info.pid)
+                    else {
+                        return;
+                    };
                     self.fas_state.working_state = State::Working;
                     self.cleaner.cleanup();
                     self.controller_state.error_ratio_ema = None;
-                    self.controller_state.controller.init_game(
-                        self.fas_state.buffer.as_ref().unwrap().package_info.pid,
-                        &self.extension,
-                    );
+                    self.controller_state
+                        .controller
+                        .init_game(pid, &self.extension);
                 }
             }
             State::Working => (),
@@ -396,7 +405,9 @@ impl Looper {
             (*desired).clone_from(&self.cpcs_attached);
         }
         self.cpcs_state.generation.fetch_add(1, Ordering::Release);
-        self.cpcs_state.worker.unpark();
+        if let Some(worker) = &self.cpcs_state.worker {
+            worker.unpark();
+        }
     }
 
     pub fn buffer_update(&mut self, data: &FasData) -> Option<BufferWorkingState> {
@@ -440,14 +451,16 @@ fn spawn_cpcs_worker(analyzer: CpcsAnalyzer) -> CpcsState {
     let generation_worker = Arc::clone(&generation);
     let latest_worker = Arc::clone(&latest);
 
+    // 线程创建失败时降级为「无 cpcs 分析」：状态仍在，只是没人消费队列，
+    // 后续 attach/detach 请求不会生效，调度主流程不受影响。
     let worker = thread::Builder::new()
         .name("cpcs".to_string())
         .spawn(move || {
             cpcs_worker_loop(analyzer, desired_worker, generation_worker, latest_worker);
         })
-        .expect("failed to spawn cpcs worker")
-        .thread()
-        .clone();
+        .map_err(|e| warn!("failed to spawn cpcs worker, cpcs analysis disabled: {e}"))
+        .ok()
+        .map(|handle| handle.thread().clone());
 
     CpcsState {
         desired,

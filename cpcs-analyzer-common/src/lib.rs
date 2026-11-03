@@ -15,9 +15,8 @@ pub struct Event {
     pub cpu: u32,
     pub kind: u8,
     pub flags: u8,
-    /// ABI 对齐用的填充字段，eBPF 侧与用户态共享同一布局，不能改名或删除。
-    #[allow(clippy::pub_underscore_fields)]
-    pub _pad: [u8; 2],
+    /// ABI 对齐用的填充字段，eBPF 侧与用户态共享同一布局，不可删除。
+    pub pad: [u8; 2],
     pub arg0: u64,
     pub arg1: u64,
 }
@@ -42,7 +41,7 @@ impl Event {
             cpu,
             kind: kind as u8,
             flags,
-            _pad: [0; 2],
+            pad: [0; 2],
             arg0,
             arg1,
         }

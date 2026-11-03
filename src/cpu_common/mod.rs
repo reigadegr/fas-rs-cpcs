@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use cpu_info::Info;
 use cpu_usage_monitor::CpuUsageMonitor;
 use extra_policy::ExtraPolicy;
@@ -286,7 +286,10 @@ impl Controller {
             let Some(max_freq) = cpu.freqs.last().copied() else {
                 continue;
             };
-            let hw_freq = cpu.read_freq().clamp(min_freq, max_freq);
+            let Some(hw_freq) = cpu.read_freq() else {
+                continue;
+            };
+            let hw_freq = hw_freq.clamp(min_freq, max_freq);
             cpu.sync_from_hw_freq(hw_freq);
         }
     }
@@ -376,15 +379,7 @@ impl Controller {
         for cpu in &self.cpu_infos {
             let policy = cpu.policy;
 
-            if let ExtraPolicy::RelRangeBound(ref rel_bound) = *EXTRA_POLICY_MAP
-                .get()
-                .context("EXTRA_POLICY_MAP not initialized")
-                .unwrap()
-                .get(&policy)
-                .context("CPU Policy not found")
-                .unwrap()
-                .lock()
-            {
+            if let Some(ExtraPolicy::RelRangeBound(rel_bound)) = Self::extra_policy(policy) {
                 graph.entry(rel_bound.rel_to).or_default().push(policy);
                 *indegree.entry(policy).or_insert(0) += 1;
             }
@@ -429,15 +424,7 @@ impl Controller {
             let Some(freq) = fas_freqs.get(policy).copied() else {
                 continue;
             };
-            if let ExtraPolicy::AbsRangeBound(ref abs_bound) = *EXTRA_POLICY_MAP
-                .get()
-                .context("EXTRA_POLICY_MAP not initialized")
-                .unwrap()
-                .get(policy)
-                .context("CPU Policy not found")
-                .unwrap()
-                .lock()
-            {
+            if let Some(ExtraPolicy::AbsRangeBound(abs_bound)) = Self::extra_policy(*policy) {
                 let min = abs_bound.min.unwrap_or_default();
                 let max = abs_bound.max.unwrap_or(isize::MAX);
                 let clamped_freq = freq.clamp(min, max);
@@ -454,16 +441,8 @@ impl Controller {
     ) -> HashMap<i32, isize> {
         for policy in sorted_policies {
             if let Some(freq) = fas_freqs.get(policy).copied() {
-                let adjusted_freq = match *EXTRA_POLICY_MAP
-                    .get()
-                    .context("EXTRA_POLICY_MAP not initialized")
-                    .unwrap()
-                    .get(policy)
-                    .context("CPU Policy not found")
-                    .unwrap()
-                    .lock()
-                {
-                    ExtraPolicy::RelRangeBound(ref rel_bound) => {
+                let adjusted_freq = match Self::extra_policy(*policy) {
+                    Some(ExtraPolicy::RelRangeBound(rel_bound)) => {
                         let rel_to_freq = fas_freqs
                             .get(&rel_bound.rel_to)
                             .copied()
@@ -487,6 +466,17 @@ impl Controller {
         }
 
         fas_freqs
+    }
+
+    /// 读取某个 policy 额外约束的快照。
+    ///
+    /// `EXTRA_POLICY_MAP` 在 [`Controller::new`] 中完成初始化；取不到说明初始化
+    /// 尚未执行或该 policy 不在表内，返回 `None` 由调用方跳过约束即可，不必 panic。
+    fn extra_policy(policy: i32) -> Option<ExtraPolicy> {
+        EXTRA_POLICY_MAP
+            .get()?
+            .get(&policy)
+            .map(|slot| *slot.lock())
     }
 
     fn reset_all_cpu_freq(&mut self) {

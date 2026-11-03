@@ -37,4 +37,8 @@ pub enum AnalyzerError {
     AppNotFound,
     #[error("Map error")]
     MapError,
+    #[error("Bpf program `{0}` not found")]
+    ProgramNotFound(String),
+    #[error("Bpf map `{0}` not found")]
+    MapNotFound(String),
 }
