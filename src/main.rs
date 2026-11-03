@@ -15,8 +15,9 @@
 // You should have received a copy of the GNU General Public License along
 // with fas-rs. If not, see <https://www.gnu.org/licenses/>.
 
+// `nursery` 等 lint 组统一由根 Cargo.toml 的 `[workspace.lints.clippy]` 配置，
+// 这里不再用源码属性重复声明，避免组级级别覆盖工作区里对单条 lint 的豁免。
 #![deny(clippy::all, clippy::pedantic)]
-#![warn(clippy::nursery)]
 #![allow(
     clippy::module_name_repetitions,
     clippy::cast_possible_truncation,

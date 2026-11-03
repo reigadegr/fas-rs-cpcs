@@ -52,6 +52,9 @@ missing_safety_doc = "allow"
 missing_panics_doc = "allow"
 cast_precision_loss = "allow"
 struct_excessive_bools = "allow"
+# serde 的 #[serde(untagged)] 会在 derive 展开的代码里生成无变体的占位 enum，
+# 被 empty_enums 误报；该类型的变体级 untagged 是解析裸配置值的必要写法。
+empty_enums = "allow"
 
 [dependencies]
 likely_stable = "0.1.3"
