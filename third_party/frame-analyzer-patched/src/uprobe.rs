@@ -49,12 +49,12 @@ impl UprobeHandler {
         program.load()?;
         let pid = NonZeroU32::new(pid as u32).ok_or(AnalyzerError::AppNotFound)?;
         program.attach(
-            "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
+            ["_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi"],
             "/system/lib64/libgui.so",
             UProbeScope::OneProcess(pid),
         ).or_else(|_e1| {
             program.attach(
-                "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE",
+                ["_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE"],
                 "/system/lib64/libgui.so",
                 UProbeScope::OneProcess(pid),
             )

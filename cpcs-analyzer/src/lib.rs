@@ -586,7 +586,7 @@ fn attach_frame_uprobe(bpf: &mut Ebpf, pid: i32, cfg: &AnalyzerConfig) -> Result
         }
 
         match program.attach(
-            symbol,
+            [symbol],
             cfg.uprobe_lib.as_str(),
             UProbeScope::OneProcess(pid),
         ) {
@@ -705,20 +705,20 @@ fn tracepoint_exists(category: &str, name: &str) -> bool {
 fn init_dag_bank(ebpf: &mut Ebpf) -> Result<()> {
     let mut frame_id: Array<&mut MapData, u64> =
         Array::try_from(ebpf.map_mut("FRAME_ID").unwrap())?;
-    frame_id.set(0, 0u64, 0)?;
+    frame_id.set(0, &0u64, 0)?;
 
     let mut sample_active: Array<&mut MapData, u32> =
         Array::try_from(ebpf.map_mut("SAMPLE_ACTIVE").unwrap())?;
-    sample_active.set(0, 0u32, 0)?;
+    sample_active.set(0, &0u32, 0)?;
 
     let mut dag_active_bank: Array<&mut MapData, u32> =
         Array::try_from(ebpf.map_mut("DAG_ACTIVE_BANK").unwrap())?;
-    dag_active_bank.set(0, 0u32, 0)?;
+    dag_active_bank.set(0, &0u32, 0)?;
 
     let mut bank_frame_id: Array<&mut MapData, u64> =
         Array::try_from(ebpf.map_mut("BANK_FRAME_ID").unwrap())?;
     for bank in 0..DAG_BANKS {
-        bank_frame_id.set(bank, 0u64, 0)?;
+        bank_frame_id.set(bank, &0u64, 0)?;
     }
 
     Ok(())
@@ -729,12 +729,12 @@ fn init_cpu_policy_filters(ebpf: &mut Ebpf, cpu_policy: &HashMap<u32, u32>) -> R
         Array::try_from(ebpf.map_mut("CPU_TO_POLICY").unwrap())?;
 
     for cpu in 0..MAX_CPUS {
-        cpu_to_policy.set(cpu, INVALID_POLICY, 0)?;
+        cpu_to_policy.set(cpu, &INVALID_POLICY, 0)?;
     }
 
     for (cpu, policy) in cpu_policy {
         if *cpu < MAX_CPUS {
-            cpu_to_policy.set(*cpu, *policy, 0)?;
+            cpu_to_policy.set(*cpu, policy, 0)?;
         }
     }
 
@@ -745,12 +745,12 @@ fn init_target_filters(ebpf: &mut Ebpf, pid: Option<u32>) -> Result<()> {
     let mut target_tgid: Array<&mut MapData, u32> =
         Array::try_from(ebpf.map_mut("TARGET_TGID").unwrap())?;
     let tgid = pid.unwrap_or(0);
-    target_tgid.set(0, tgid, 0)?;
+    target_tgid.set(0, &tgid, 0)?;
 
     let mut target_tids: UserHashMap<&mut MapData, u32, u8> =
         UserHashMap::try_from(ebpf.map_mut("TARGET_TIDS").unwrap())?;
     for tid in list_task_tids(tgid)? {
-        let _ = target_tids.insert(tid, 1u8, 0);
+        let _ = target_tids.insert(&tid, &1u8, 0);
     }
 
     Ok(())
@@ -775,7 +775,7 @@ fn refresh_target_tids(ebpf: &mut Ebpf, pid: u32) -> Result<()> {
     }
 
     for tid in tids {
-        let _ = target_tids.insert(tid, 1u8, 0);
+        let _ = target_tids.insert(&tid, &1u8, 0);
     }
 
     Ok(())

@@ -27,7 +27,7 @@ use std::{
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fs_extra::{dir, file};
-use zip::{CompressionMethod, write::FileOptions};
+use zip::{CompressionMethod, write::SimpleFileOptions};
 use zip_ext::zip_create_from_directory_with_options;
 
 #[derive(Parser)]
@@ -165,7 +165,7 @@ fn build(release: bool, verbose: bool) -> Result<()> {
     let build_type = if release { "release" } else { "debug" };
     let package_path = output_root.join(format!("fas-rs({build_type}).zip"));
 
-    let options: FileOptions<'_, ()> = FileOptions::default()
+    let options: SimpleFileOptions = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(9));
     zip_create_from_directory_with_options(&package_path, &temp_dir, |_| options)?;
