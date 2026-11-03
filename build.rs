@@ -74,7 +74,7 @@ fn cal_version_code(version: &str) -> Result<usize> {
     let patch: usize = patch.parse()?;
 
     // 版本号计算规则：主版本 * 100000 + 次版本 * 1000 + 修订版本
-    Ok(manjor * 100000 + minor * 1000 + patch)
+    Ok(manjor * 100_000 + minor * 1000 + patch)
 }
 
 fn gen_module_prop(data: &CargoConfig) -> Result<()> {
@@ -84,7 +84,8 @@ fn gen_module_prop(data: &CargoConfig) -> Result<()> {
     let authors = &package.authors;
     let mut author = String::new();
     for a in authors {
-        author += &format!("{a} ");
+        author.push_str(a);
+        author.push(' ');
     }
     let author = author.trim();
 

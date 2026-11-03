@@ -18,7 +18,7 @@
  */
 use std::{env, fs, path::Path, process::Command};
 
-use anyhow::{Ok, Result};
+use anyhow::{Context, Ok, Result};
 
 fn main() -> Result<()> {
     install_ebpf_linker()?;
@@ -35,7 +35,9 @@ fn install_ebpf_linker() -> Result<()> {
     let out_dir = env::var("OUT_DIR")?;
     let out_dir = Path::new(&out_dir);
     let target_dir = out_dir.join("temp_target");
-    let target_dir_str = target_dir.to_str().unwrap();
+    let target_dir_str = target_dir
+        .to_str()
+        .context("target dir path is not valid UTF-8")?;
 
     Command::new("cargo")
         .args([
@@ -54,13 +56,18 @@ fn install_ebpf_linker() -> Result<()> {
 
 fn build_ebpf() -> Result<()> {
     let current_dir = env::current_dir()?;
-    let project_path = current_dir.parent().unwrap().join("frame-analyzer-ebpf");
+    let project_path = current_dir
+        .parent()
+        .context("crate directory has no parent")?
+        .join("frame-analyzer-ebpf");
     let out_dir = env::var("OUT_DIR")?;
     let out_dir = Path::new(&out_dir);
     let target_dir = out_dir.join("ebpf_target");
-    let target_dir_str = target_dir.to_str().unwrap();
+    let target_dir_str = target_dir
+        .to_str()
+        .context("target dir path is not valid UTF-8")?;
     let bin = out_dir.join("temp_target").join("bin");
-    let bin = bin.to_str().unwrap();
+    let bin = bin.to_str().context("bin dir path is not valid UTF-8")?;
 
     if !target_dir.exists() {
         fs::create_dir(&target_dir)?;
