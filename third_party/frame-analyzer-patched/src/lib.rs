@@ -83,7 +83,7 @@ mod uprobe;
 use std::{
     collections::{HashMap, VecDeque},
     os::unix::io::AsRawFd,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use analyze_target::AnalyzeTarget;
@@ -284,21 +284,25 @@ impl Analyzer {
     /// # }
     /// ```
     pub fn recv(&mut self) -> Option<(Pid, Duration)> {
-        if self.buffer.is_empty() {
-            if let Some(ref mut poll) = self.poll {
-                let mut events = Events::with_capacity(EVENT_MAX);
-                let _ = poll.poll(&mut events, None);
+        loop {
+            if self.buffer.is_empty() {
+                if let Some(ref mut poll) = self.poll {
+                    let mut events = Events::with_capacity(EVENT_MAX);
+                    let _ = poll.poll(&mut events, None);
 
-                self.buffer.extend(events.iter().map(event_to_pid));
+                    self.buffer.extend(events.iter().map(event_to_pid));
+                }
+
+                let _ = self.register_poll();
             }
 
-            let _ = self.register_poll();
+            let pid = self.buffer.pop_front()?;
+            // `update` 返回 None 代表这条 ring 事件被过滤掉了（同一帧内的重复提交），
+            // 继续取下一个，直到拿到真正的一帧。
+            if let Some(frametime) = self.map.get_mut(&pid)?.update() {
+                return Some((pid, frametime));
+            }
         }
-
-        let pid = self.buffer.pop_front()?;
-        let frametime = self.map.get_mut(&pid)?.update()?;
-
-        Some((pid, frametime))
     }
 
     /// Attempts to wait for a value on this receiver, returning `None` if it waits more than timeout
@@ -328,21 +332,33 @@ impl Analyzer {
     /// # }
     /// ```
     pub fn recv_timeout(&mut self, time: Duration) -> Option<(Pid, Duration)> {
-        if self.buffer.is_empty() {
-            if let Some(ref mut poll) = self.poll {
-                let mut events = Events::with_capacity(EVENT_MAX);
-                let _ = poll.poll(&mut events, Some(time));
+        let deadline = Instant::now() + time;
 
-                self.buffer.extend(events.iter().map(event_to_pid));
+        loop {
+            if self.buffer.is_empty() {
+                if let Some(ref mut poll) = self.poll {
+                    let mut events = Events::with_capacity(EVENT_MAX);
+                    let _ = poll.poll(
+                        &mut events,
+                        Some(deadline.saturating_duration_since(Instant::now())),
+                    );
+
+                    self.buffer.extend(events.iter().map(event_to_pid));
+                }
+
+                let _ = self.register_poll();
             }
 
-            let _ = self.register_poll();
+            let pid = self.buffer.pop_front()?;
+            // 同 `recv`：跳过被过滤的重复提交事件，但整体不超过调用方给的超时。
+            if let Some(frametime) = self.map.get_mut(&pid)?.update() {
+                return Some((pid, frametime));
+            }
+
+            if Instant::now() >= deadline {
+                return None;
+            }
         }
-
-        let pid = self.buffer.pop_front()?;
-        let frametime = self.map.get_mut(&pid)?.update()?;
-
-        Some((pid, frametime))
     }
 
     /// Whether the target application has been attached by the `Analyzer`

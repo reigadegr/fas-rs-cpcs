@@ -47,19 +47,25 @@ impl AnalyzeTarget {
         let item = ring.next()?;
         let event = unsafe { trans(&item) };
 
+        // 同一帧内可能不止一次提交（例如游戏主 surface 与 SDK 覆盖层各提交一次，
+        // 间隔通常不足 1ms），这类事件的间隔会被下面的区间过滤掉。过滤掉时必须返回
+        // None，否则调用方会把上一帧的帧时间当成新的一帧重复上报，使统计窗口与
+        // 真实时间脱钩。返回 None 只表示「这条事件不是一帧」，由调用方继续取下一个。
+        let mut frametime = None;
         if let Some(last_ns) = self.last_ktime_ns {
             let frametime_ns = event.ktime_ns.saturating_sub(last_ns);
             if (MIN_FRAME_NS..=MAX_FRAME_NS).contains(&frametime_ns) {
                 if self.frametimes.len() >= 144 {
                     self.frametimes.pop_back();
                 }
-                self.frametimes
-                    .push_front(Duration::from_nanos(frametime_ns));
+                let d = Duration::from_nanos(frametime_ns);
+                self.frametimes.push_front(d);
+                frametime = Some(d);
             }
         }
         self.last_ktime_ns = Some(event.ktime_ns);
 
-        self.frametimes.front().copied()
+        frametime
     }
 }
 
