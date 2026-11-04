@@ -22,7 +22,12 @@ use frame_analyzer_ebpf_common::FrameSignal;
 
 use crate::uprobe::UprobeHandler;
 
-const MIN_FRAME_NS: u64 = 1_000_000;
+/// 相邻两次提交短于该阈值就认为是同一帧内的重复提交，不算一帧。
+///
+/// 实测同帧第二次提交的间隔中位约 0.46ms，但尾部会越过 1ms（抓到过 1.07ms 的样本
+/// 被误当成真实帧），因此取 2ms 留出余量。该值必须远小于最高刷新率的帧间隔
+/// （120Hz 为 8.33ms），否则真实帧会被吞掉。
+const MIN_FRAME_NS: u64 = 2_000_000;
 const MAX_FRAME_NS: u64 = 200_000_000;
 
 pub struct AnalyzeTarget {
