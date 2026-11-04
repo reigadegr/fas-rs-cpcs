@@ -633,13 +633,8 @@ impl UprobeHandler {
 }
 
 fn load_bpf() -> Result<Ebpf> {
-    #[cfg(debug_assertions)]
-    let bpf = Ebpf::load(include_bytes_aligned!(concat!(
-        env!("OUT_DIR"),
-        "/ebpf_target/bpfel-unknown-none/debug/cpcs-analyzer"
-    )))?;
-
-    #[cfg(not(debug_assertions))]
+    // eBPF 程序固定由 build.rs 以 release 编译（原因见 build.rs），所以这里的产物
+    // 路径不随宿主 profile 变化，debug 构建同样读 release 目录。
     let bpf = Ebpf::load(include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
         "/ebpf_target/bpfel-unknown-none/release/cpcs-analyzer"
