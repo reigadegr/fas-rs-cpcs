@@ -74,7 +74,7 @@ mlua = { version = "0.12.2", features = ["luajit", "vendored", "error-send"] }
 frame-analyzer = { path = "third_party/frame-analyzer-patched" }
 dumpsys-rs = { git = "https://github.com/reigadegr/dumpsys-rs" }
 mimalloc = { version = "0.1.52", features = ["v2", "no_thp", "override"] }
-nix = { version = "0.31.3", features = ["sched"] }
+nix = { version = "0.32.0", features = ["sched"] }
 cpcs-analyzer = { path = "cpcs-analyzer" }
 
 [build-dependencies]
